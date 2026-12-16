@@ -25,7 +25,7 @@ AppSource so it can be installed from Power BI's *Get more visuals*.
 | Visual GUID | `TableSearch` |
 | Visual class | `TableSearchVisual` (`src/visual.ts`) |
 | Settings class | `TableSearchSettings` (`src/settings.ts`) |
-| Artifact | `dist/TableSearch.1.3.2.0.pbiviz` |
+| Artifact | `dist/TableSearch.1.3.10.0.pbiviz` |
 
 ⚠️ **The GUID is permanent.** `pbiviz` derives the output filename from `guid` + `version`, and
 Power BI binds reports to the GUID. Changing it after release breaks every report already using the
@@ -119,7 +119,7 @@ Three source files, no framework.
   container width stretched proportionally across the non-manual columns, so the table fills the
   visual instead of leaving a bare gap; a manually-sized column never stretches.
 - **`src/visual.ts`** — Power BI only. Selection IDs via
-  `createSelectionIdBuilder().withTable(table, i)`, two-way cross-filtering with an
+  `createSelectionIdBuilder().withCategory(category, i)`, two-way cross-filtering with an
   `applyingSelection` guard, `fetchMoreData` paging against `dataView.metadata.segment`,
   field-well sort, a resize fast-path that skips re-extraction, a context-menu bridge (right-click
   on a row calls `showContextMenu` with that row's selection id, right-click on a column header
@@ -130,9 +130,14 @@ Three source files, no framework.
 - **`src/settings.ts`** — the format pane, via `powerbi-visuals-utils-formattingmodel`. Four
   cards: Table (row height, text size, alternate shading, show totals row, show links as icon —
   column widths themselves are not a format-pane setting; they live only in the table's own
-  drag-to-resize state), Column search (show/hide), Cell elements (per-column background/font colour, with the *fx* rule
-  editor via `instanceKind: ConstantOrRule` — the only way to reach conditional formatting, since
-  the field well's own right-click menu is hardcoded to native visuals and never offers it to
+  drag-to-resize state), Column search (show/hide), Cell elements (per-column background/font colour;
+  with the *fx* button, which the maintainer requires. Power BI evaluates *fx* rules only for a
+  `categorical` mapping: with `table` it returned no colours at all (recorded in Desktop on
+  2026-12-16), so `toTable` in `visual.ts` rebuilds rows from categorical data; confirmed working
+  in Desktop the same day. Do not go back to a `table` mapping. Built-in colour rules were tried
+  in 1.3.6.0 and rejected; do not add them back. A saved *fx* rule can make the host return an
+  extra column with no role, which `fieldWellColumns` in `visual.ts` drops. The field well's own
+  right-click menu is hardcoded to native visuals and never offers conditional formatting to
   custom ones), Colors (header, text, grid, selected row). Every `name` here must match an entry
   under `objects` in `capabilities.json` exactly, or the pane drops the slice without complaint.
   Colours and text size reach the table as CSS custom properties, so a change restyles it without
@@ -211,7 +216,7 @@ What the submission used, for when all three are resolved and it's time to resub
 
 | Field | Value |
 | --- | --- |
-| Package | `dist/TableSearch.1.3.2.0.pbiviz` (rebuild with `npm run package`; run `npm install` first on a fresh machine) |
+| Package | `dist/TableSearch.1.3.10.0.pbiviz` (rebuild with `npm run package`; run `npm install` first on a fresh machine) |
 | Sample report | `sample.pbix` (Financial Sample data, visual on a page). **Partner Center requires it** — not optional, and it is not in the repo. Built from `Sample/` (PBIP), not yet exported |
 | Screenshots | `assets/screenshot-1.png`, `screenshot-2.png` — Partner Center wants exactly 1366×768 PNG, filename alphanumeric/dash/underscore only |
 | Support URL | <https://github.com/francesco1119/TableSearch/issues> |

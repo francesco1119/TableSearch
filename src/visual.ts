@@ -65,6 +65,46 @@ function readCellStyle(objects: powerbi.DataViewObjects | undefined): ICellStyle
     return background || color ? { background, color } : null;
 }
 
+/**
+ * Lays the categorical dataView out as rows and columns.
+ *
+ * The visual is a table, but it asks for categorical data because that is the only mapping for
+ * which Power BI evaluates *fx* colour rules. `index` becomes the place within a row, and each
+ * row carries its resolved colours in `objects`, in the same order.
+ */
+function toTable(dataView: DataView | undefined): DataViewTable | null {
+    const categorical = dataView && dataView.categorical;
+    const parts: (powerbi.DataViewCategoryColumn | powerbi.DataViewValueColumn)[] = [
+        ...((categorical && categorical.categories) || []),
+        ...((categorical && categorical.values) || []),
+    ];
+    if (parts.length === 0) {
+        return null;
+    }
+    const columns = parts.map((part, index) => ({ ...part.source, index }));
+    const length = Math.max(...parts.map((part) => (part.values || []).length));
+    const hasObjects = parts.some((part) => !!part.objects);
+    const rows: powerbi.DataViewTableRow[] = [];
+    for (let r = 0; r < length; r++) {
+        const row: powerbi.DataViewTableRow = parts.map((part) => part.values[r]);
+        if (hasObjects) {
+            row.objects = parts.map((part) => part.objects && part.objects[r]) as powerbi.DataViewObjects[];
+        }
+        rows.push(row);
+    }
+    return { columns, rows };
+}
+
+/**
+ * The columns the user put in the field well.
+ *
+ * A conditional-formatting rule makes the host add the field the rule depends on to the query,
+ * and it comes back as one more column that belongs to no role. It must not be drawn.
+ */
+function fieldWellColumns(table: DataViewTable): powerbi.DataViewMetadataColumn[] {
+    return table.columns.filter((c) => !!c.roles && (c.roles.row || c.roles.columns));
+}
+
 export class TableSearchVisual implements IVisual {
     private readonly host: IVisualHost;
     private readonly selectionManager: ISelectionManager;
@@ -84,6 +124,10 @@ export class TableSearchVisual implements IVisual {
 
     /** Power BI's field-well sort as of the last update, so it's applied only when it changes. */
     private hostSortKey: string | null = null;
+    /** The field list as of the last update; a change re-applies Power BI's sort. */
+    private hostFieldsKey: string | null = null;
+    /** Column position -> queryName, from the last update; used to report clicked sorts. */
+    private queryNames: string[] = [];
 
     /** Set while a `fetchMoreData` request is outstanding. */
     private waitingForMoreData = false;
@@ -107,6 +151,7 @@ export class TableSearchVisual implements IVisual {
             onRowHover: (row, items, x, y) => this.onRowHover(row, items, x, y),
             onRowHoverEnd: () => this.onRowHoverEnd(),
             onLaunchUrl: (url) => this.host.launchUrl(url),
+            onSortChanged: (sort) => this.onTableSort(sort),
         });
         this.table.setLocale(this.host.locale);
         this.table.setAppearance(this.appearance());
@@ -137,10 +182,19 @@ export class TableSearchVisual implements IVisual {
         }
 
         const dataView: DataView | undefined = options.dataViews && options.dataViews[0];
-        const table = dataView && dataView.table;
+        const table = toTable(dataView);
         if (!table) {
+            // Every field was removed: don't leave the previous data on screen.
+            this.ids = [];
+            this.columnIds = [];
+            this.queryNames = [];
+            this.hostFieldsKey = null;
+            this.hostSortKey = null;
+            this.waitingForMoreData = false;
+            this.table.setData([], [], null, null);
             return;
         }
+        const fields = fieldWellColumns(table);
 
         this.settings = this.formattingService.populateFormattingSettingsModel(
             TableSearchSettings,
@@ -148,31 +202,65 @@ export class TableSearchVisual implements IVisual {
         );
         // The Cell elements card is per column, so it can only be built once the field well is
         // known. Rebuilt every update because that field well can change.
-        this.settings.cellElements.setColumns(this.formatTargets(table));
+        this.settings.cellElements.setColumns(this.formatTargets(fields));
         this.table.setAppearance(this.appearance());
 
         this.waitingForMoreData = false;
 
-        const { columns, rows, ids, columnIds, sort, styles } = this.extract(table);
+        const { columns, rows, ids, columnIds, sort, styles } = this.extract(dataView, table, fields);
         this.ids = ids;
         this.columnIds = columnIds;
 
         // Only push Power BI's sort when it actually changed; otherwise every update (a
         // cross-filter, a data page, a format-pane edit) would wipe the sort the user clicked.
-        const sortColumn = sort && table.columns[sort.column];
+        const sortColumn = sort && fields[sort.column];
         const sortColumnId = sortColumn?.queryName || sortColumn?.displayName || '';
         // The field list is part of the key: if it changes, a kept sort index could point at a
         // different column, so the host's sort is re-applied.
-        const fieldsKey = table.columns.map((c) => c.queryName || c.displayName).join('|');
-        const sortKey = `${fieldsKey}#${sort ? `${sortColumnId}:${sort.direction}` : ''}`;
-        const sortChanged = sortKey !== this.hostSortKey;
-        this.hostSortKey = sortKey;
+        this.queryNames = fields.map((c) => c.queryName || c.displayName);
+        const fieldsKey = this.queryNames.join('|');
+        const fieldsChanged = fieldsKey !== this.hostFieldsKey;
+        this.hostFieldsKey = fieldsKey;
+        // A dataView without sort metadata is not a change: after a slicer moves, Power BI can
+        // send updates with and without its default (first column) sort, and treating that
+        // flip as a change reset the user's clicked sort back to the first column.
+        const hostSort = sort ? `${sortColumnId}:${sort.direction}` : null;
+        const sortChanged =
+            fieldsChanged || (hostSort !== null && hostSort !== this.hostSortKey);
+        if (fieldsChanged || hostSort !== null) {
+            this.hostSortKey = hostSort;
+        }
 
         this.table.setData(columns, rows, styles, sortChanged ? sort : undefined);
         this.table.layout();
         this.restoreSelection();
 
         this.requestMoreDataIfAvailable(dataView);
+    }
+
+    /**
+     * Reports a header-click sort to Power BI. The capabilities declare custom sorting, so the
+     * host keeps whatever sort it was last told and sends it back on every data update; if it
+     * is never told, it keeps re-sending its default (first column) and the click is lost when
+     * a slicer moves. Telling it also saves the sort with the report.
+     */
+    private onTableSort(sort: ISortState | null): void {
+        const queryName = sort ? this.queryNames[sort.column] : undefined;
+        this.hostSortKey = sort && queryName ? `${queryName}:${sort.direction}` : null;
+        this.host.applyCustomSort({
+            sortDescriptors:
+                sort && queryName
+                    ? [
+                          {
+                              queryName,
+                              sortDirection:
+                                  sort.direction === 'asc'
+                                      ? PowerBISortDirection.Ascending
+                                      : PowerBISortDirection.Descending,
+                          },
+                      ]
+                    : [],
+        });
     }
 
     /** Called by the host to render the format pane. */
@@ -204,13 +292,16 @@ export class TableSearchVisual implements IVisual {
         this.columnIds = [];
     }
 
-    private extract(table: DataViewTable): IExtracted {
+    private extract(
+        dataView: DataView,
+        table: DataViewTable,
+        fields: powerbi.DataViewMetadataColumn[]
+    ): IExtracted {
         const rows = (table.rows || []) as unknown[][];
 
-        const columns: ITableColumn[] = table.columns.map((d) => {
+        const columns: ITableColumn[] = fields.map((d) => {
             let type: ITableColumn['type'] = 'string';
-            // A row identifier is always shown as text, whatever Power BI calls it.
-            if (d.type && !(d.roles && d.roles.row)) {
+            if (d.type) {
                 if (d.type.bool) {
                     type = 'boolean';
                 } else if (d.type.integer || d.type.numeric) {
@@ -221,17 +312,30 @@ export class TableSearchVisual implements IVisual {
             }
             const isUrl = !!(d.type && d.type.misc && d.type.misc.webUrl);
             const isImage = !!(d.type && d.type.misc && d.type.misc.imageUrl);
-            return { label: d.displayName, index: d.index!, type, isUrl, isImage, format: d.format };
+            return {
+                key: d.queryName || d.displayName,
+                label: d.displayName,
+                index: d.index!,
+                type,
+                isIdentifier: !!(d.roles && d.roles.row),
+                isUrl,
+                isImage,
+                format: d.format,
+            };
         });
 
-        const ids = rows.map((_, rowIndex) =>
-            this.host.createSelectionIdBuilder().withTable(table, rowIndex).createSelectionId()
-        );
+        // Without a row identifier there is a single row of measures and nothing to select.
+        const category = (dataView.categorical.categories || [])[0];
+        const ids = category
+            ? rows.map((_, rowIndex) =>
+                  this.host.createSelectionIdBuilder().withCategory(category, rowIndex).createSelectionId()
+              )
+            : [];
 
         // `withMeasure` scopes the id to the column's queryName, matching the `selector: {
         // metadata: queryName }` the Cell elements card uses — that agreement is what makes the
         // context menu offer conditional formatting for the right column.
-        const columnIds = table.columns.map((d) =>
+        const columnIds = fields.map((d) =>
             this.host
                 .createSelectionIdBuilder()
                 .withMeasure(d.queryName || d.displayName)
@@ -239,23 +343,23 @@ export class TableSearchVisual implements IVisual {
         );
 
         // Power BI allows several sort columns; the table sorts by one, so the primary wins.
-        const sorted = table.columns
+        const sorted = fields
             .filter((d) => d.sort)
             .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
         const primary = sorted[0];
         const sort: ISortState | null = primary
             ? {
-                  column: table.columns.indexOf(primary),
+                  column: fields.indexOf(primary),
                   direction: primary.sort === PowerBISortDirection.Ascending ? 'asc' : 'desc',
               }
             : null;
 
-        return { columns, rows, ids, columnIds, sort, styles: this.extractStyles(table, columns) };
+        return { columns, rows, ids, columnIds, sort, styles: this.extractStyles(table, fields, columns) };
     }
 
     /** One entry per field-well column, carrying whatever colour is already set on it. */
-    private formatTargets(table: DataViewTable): IColumnTarget[] {
-        return table.columns.map((column) => {
+    private formatTargets(fields: powerbi.DataViewMetadataColumn[]): IColumnTarget[] {
+        return fields.map((column) => {
             const style = readCellStyle(column.objects);
             return {
                 displayName: column.displayName,
@@ -274,10 +378,11 @@ export class TableSearchVisual implements IVisual {
      */
     private extractStyles(
         table: DataViewTable,
+        fields: powerbi.DataViewMetadataColumn[],
         columns: ITableColumn[]
     ): (ICellStyle | null)[][] | null {
         const perColumn = new Map<number, ICellStyle>();
-        table.columns.forEach((column) => {
+        fields.forEach((column) => {
             const style = readCellStyle(column.objects);
             if (style && column.index !== undefined) {
                 perColumn.set(column.index, style);
@@ -293,7 +398,14 @@ export class TableSearchVisual implements IVisual {
         return rows.map((row) =>
             columns.map((column) => {
                 const fromRule = row.objects && readCellStyle(row.objects[column.index]);
-                return fromRule || perColumn.get(column.index) || null;
+                const constant = perColumn.get(column.index);
+                // Per property: a background rule must not drop a plain font colour.
+                return fromRule && constant
+                    ? {
+                          background: fromRule.background || constant.background,
+                          color: fromRule.color || constant.color,
+                      }
+                    : fromRule || constant || null;
             })
         );
     }
@@ -365,7 +477,7 @@ export class TableSearchVisual implements IVisual {
     }
 
     /**
-     * The table mapping uses a windowed data reduction, so the host hands over one window at a
+     * The mapping uses a windowed data reduction, so the host hands over one window at a
      * time and appends the next only when asked. `metadata.segment` is present for as long as
      * the result is incomplete.
      */

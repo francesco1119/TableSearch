@@ -87,18 +87,19 @@ export interface IColumnTarget {
 }
 
 /**
- * Conditional formatting, the same shape as the native table's *Cell elements*.
+ * Per-column background and font colour, each with Power BI's *fx* button
+ * (`instanceKind: ConstantOrRule`).
  *
- * Two things make it work, and neither is optional:
+ * - `dataViewWildcard` in the selector asks the host to evaluate a rule once per row; a plain
+ *   colour has no row to vary by, so it is stored under `altConstantSelector`.
+ * - The host only evaluates rules for a `categorical` data mapping. With a `table` mapping it
+ *   saves the rule and returns no colour at all (checked in Power BI Desktop, 2026-12-16).
  *
- * - `selector: { metadata: queryName }` scopes the property to one column, so each column
- *   keeps its own colour instead of all of them sharing one value.
- * - `instanceKind: ConstantOrRule` is what puts the *fx* button on the slice. Without it the
- *   user gets a plain colour picker and no rules, gradient or field value at all.
+ * `selector: { metadata: queryName }` scopes every property to one column; the values come back
+ * on that column's metadata `objects`.
  *
  * The card is rebuilt on every update because the field well can change under us, and it is a
- * `Container` rather than two slices per column so the pane shows one column dropdown however
- * wide the table gets.
+ * `Container` so the pane shows one column dropdown however wide the table gets.
  */
 class CellElementsCard extends Card {
     name = 'cellElements';
@@ -108,26 +109,28 @@ class CellElementsCard extends Card {
 
     public setColumns(columns: IColumnTarget[]): void {
         const items = columns.map((column) => {
-            const selector = { metadata: column.queryName };
+            // matchingOption 1 = InstancesOnly: the table computes its own totals row.
+            const selector = {
+                data: [{ dataViewWildcard: { matchingOption: 1 } }],
+                metadata: column.queryName,
+            };
+            const altConstantSelector = { metadata: column.queryName };
+            const color = (name: string, displayName: string, value: string | undefined) =>
+                new formattingSettings.ColorPicker({
+                    name,
+                    displayName,
+                    value: { value: value || '' },
+                    selector,
+                    altConstantSelector,
+                    instanceKind: powerbi.VisualEnumerationInstanceKinds.ConstantOrRule,
+                    isNoFillItemSupported: true,
+                });
+
             const item = new formattingSettings.ContainerItem();
             item.displayName = column.displayName;
             item.slices = [
-                new formattingSettings.ColorPicker({
-                    name: 'backgroundColor',
-                    displayName: 'Background color',
-                    value: { value: column.background || '' },
-                    selector,
-                    instanceKind: powerbi.VisualEnumerationInstanceKinds.ConstantOrRule,
-                    isNoFillItemSupported: true,
-                }),
-                new formattingSettings.ColorPicker({
-                    name: 'fontColor',
-                    displayName: 'Font color',
-                    value: { value: column.fontColor || '' },
-                    selector,
-                    instanceKind: powerbi.VisualEnumerationInstanceKinds.ConstantOrRule,
-                    isNoFillItemSupported: true,
-                }),
+                color('backgroundColor', 'Background color', column.background),
+                color('fontColor', 'Font color', column.fontColor),
             ];
             return item;
         });

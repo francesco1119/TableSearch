@@ -94,25 +94,25 @@
     },
     "dataViewMappings": [
         {
-            "table": {
-                "rows": {
-                    "select": [
-                        {
-                            "for": {
-                                "in": "row"
-                            }
-                        },
-                        {
-                            "for": {
-                                "in": "columns"
-                            }
-                        }
-                    ],
+            "categorical": {
+                "categories": {
+                    "for": {
+                        "in": "row"
+                    },
                     "dataReductionAlgorithm": {
                         "window": {
                             "count": 30000
                         }
                     }
+                },
+                "values": {
+                    "select": [
+                        {
+                            "for": {
+                                "in": "columns"
+                            }
+                        }
+                    ]
                 }
             }
         }

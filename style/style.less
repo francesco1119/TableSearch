@@ -182,16 +182,18 @@
   top: 0;
   left: 0;
   display: flex;
-  align-items: center;
+  /* Cells fill the row, so a background colour does too; line-height centres their text. */
+  align-items: stretch;
   cursor: pointer;
   border-bottom: 1px solid var(--ts-grid, @border);
 
-  &:hover {
-    background: @row-hover;
-  }
-
   &.ts-alt {
     background: fade(#000, 3%);
+  }
+
+  /* After .ts-alt, which has the same specificity and would otherwise win. */
+  &:hover {
+    background: @row-hover;
   }
 
   &.ts-selected {
@@ -216,6 +218,9 @@
 .ts-image {
   max-width: 100%;
   display: block;
+  position: relative;
+  top: 50%;
+  transform: translateY(-50%);
 }
 
 .ts-link {
@@ -228,6 +233,7 @@
 
   &.ts-link-icon {
     display: inline-flex;
+    vertical-align: middle;
     text-decoration: none;
 
     &:hover {

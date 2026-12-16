@@ -15,11 +15,15 @@ import { valueFormatter } from 'powerbi-visuals-utils-formattingutils';
 export type ColumnType = 'string' | 'number' | 'date' | 'boolean';
 
 export interface ITableColumn {
+    /** Identifies the field across updates; labels can repeat or be renamed. */
+    key: string;
     /** Header text, from the Power BI field well. */
     label: string;
     /** Position of this column's value within a row array. */
     index: number;
     type: ColumnType;
+    /** A row identifier (a year, an order number): numbers are shown as is and never summed. */
+    isIdentifier?: boolean;
     /** Set when the model tags this field's data category as Web URL — rendered as a link. */
     isUrl?: boolean;
     /** Set when the model tags this field's data category as Image URL — rendered as a thumbnail. */
@@ -93,6 +97,8 @@ export interface ITableCallbacks {
     onRowHoverEnd(): void;
     /** Click on a Web URL cell, routed through the host's launchUrl API. */
     onLaunchUrl(url: string): void;
+    /** The user clicked a header and changed the sort (null = sort switched off). */
+    onSortChanged?(sort: ISortState | null): void;
 }
 
 type Row = unknown[];
@@ -226,8 +232,10 @@ export class SearchTable {
      */
     private cellStyles: (ICellStyle | null)[][] | null = null;
 
-    /** Filter text per column index, lower-cased. Absent or '' means no filter on that column. */
-    private readonly filters = new Map<number, string>();
+    /** Filter text per column index, as typed. Absent means no filter on that column. */
+    private filters = new Map<number, string>();
+    /** Filters only apply while their boxes are visible, or rows would be hidden with no clue why. */
+    private showSearch = true;
     private sort: ISortState | null = null;
 
     /** Indices into `rows`, after filtering and sorting. The body renders this. */
@@ -262,7 +270,9 @@ export class SearchTable {
     /** What's actually applied to the DOM: `columnWidths`, with any leftover container width
      *  stretched across the non-manual columns. Kept separate so a resize doesn't compound. */
     private renderWidths: number[] = [];
-    /** User-dragged widths that survive a data refresh, keyed by column label. */
+    /** Body width the columns were last fitted to; it changes when a scrollbar comes or goes. */
+    private laidOutWidth = 0;
+    /** User-dragged widths that survive a data refresh, keyed by column key. */
     private readonly manualWidths = new Map<string, number>();
     private measureCtx: CanvasRenderingContext2D | null = null;
 
@@ -332,8 +342,9 @@ export class SearchTable {
     /**
      * Replaces the data.
      *
-     * Filters are keyed by column index and survive a row-only refresh, which is what makes the
-     * table usable while a slicer elsewhere on the page is being adjusted.
+     * Filters survive a refresh, which is what makes the table usable while a slicer elsewhere
+     * on the page is being adjusted. When the field list changes, filters and column order
+     * follow the fields that are still there.
      *
      * `sort` replaces the current sort when given; `undefined` keeps whatever the user last
      * clicked, so a cross-filter or a data page arriving doesn't throw it away.
@@ -346,20 +357,38 @@ export class SearchTable {
     ): void {
         const columnsChanged =
             columns.length !== this.columns.length ||
-            columns.some((c, i) => this.columns[i].label !== c.label || this.columns[i].type !== c.type);
+            columns.some((c, i) => {
+                const old = this.columns[i];
+                return old.key !== c.key || old.label !== c.label || old.type !== c.type;
+            });
+        const previous = this.columns;
 
         this.columns = columns;
         this.rows = rows;
         this.cellStyles = cellStyles || null;
         this.filterText = [];
         this.hoverRow = null;
+        // Row indices mean nothing against a new set of rows.
+        this.focusedRow = null;
 
         if (columnsChanged) {
-            this.filters.clear();
-            if (this.sort && this.sort.column >= columns.length) {
-                this.sort = null;
-            }
-            this.order = columns.map((_, i) => i);
+            const moved = (i: number) => columns.findIndex((c) => c.key === previous[i].key);
+
+            const filters = new Map<number, string>();
+            this.filters.forEach((text, i) => {
+                if (moved(i) >= 0) {
+                    filters.set(moved(i), text);
+                }
+            });
+            this.filters = filters;
+
+            const sortedColumn = this.sort ? moved(this.sort.column) : -1;
+            this.sort = sortedColumn >= 0 ? { ...this.sort!, column: sortedColumn } : null;
+
+            // Only a hand-made order is worth keeping; otherwise follow the field well.
+            const reordered = this.order.some((position, i) => position !== i);
+            const kept = reordered ? this.order.map(moved).filter((i) => i >= 0) : [];
+            this.order = kept.concat(columns.map((_, i) => i).filter((i) => !kept.includes(i)));
             this.buildHeader();
         }
 
@@ -381,6 +410,8 @@ export class SearchTable {
         style.setProperty('--ts-selected', appearance.selectionColor);
 
         this.root.classList.toggle('ts-no-search', !appearance.showSearch);
+        const searchChanged = appearance.showSearch !== this.showSearch;
+        this.showSearch = appearance.showSearch;
         this.alternateRows = appearance.alternateRows;
         this.showTotals = appearance.showTotals;
         const linkIconChanged = appearance.linkIcon !== this.linkIcon;
@@ -403,6 +434,10 @@ export class SearchTable {
             // The virtualiser caches measurements against the old height, so it has to be told
             // before the next paint.
             this.syncVirtualizer();
+            this.virtualizer?.measure();
+        }
+        if (searchChanged) {
+            this.refreshView();
         }
         this.renderBody();
         this.renderTotals();
@@ -510,10 +545,16 @@ export class SearchTable {
             filter.type = 'text';
             filter.className = 'ts-th-filter';
             filter.placeholder = `Filter ${column.label}...`;
+            // The header is rebuilt when a column is moved; the filter is still on, so show it.
+            filter.value = this.filters.get(i) || '';
             filter.setAttribute('aria-label', `Filter ${column.label}`);
 
             const apply = () => {
-                const value = filter.value.trim().toLowerCase();
+                if (this.filterInputs.get(i) !== filter) {
+                    // A keystroke still pending when the header was rebuilt: the box is gone.
+                    return;
+                }
+                const value = filter.value.trim();
                 if (value) {
                     this.filters.set(i, value);
                 } else {
@@ -539,7 +580,7 @@ export class SearchTable {
             resizeHandle.addEventListener('pointerdown', (evt) => this.startResize(evt, i));
             resizeHandle.addEventListener('dblclick', (evt) => {
                 evt.stopPropagation();
-                this.manualWidths.delete(column.label);
+                this.manualWidths.delete(column.key);
                 this.columnWidths[i] = this.measureColumnWidth(i);
                 this.applyColumnWidths();
                 this.renderBody();
@@ -558,14 +599,14 @@ export class SearchTable {
     }
 
     /**
-     * Recomputes every column's width: a user-dragged width if there is one (keyed by label, so
+     * Recomputes every column's width: a user-dragged width if there is one (keyed by field, so
      * it survives a data refresh), else an auto-fit width from the header label and a sample of
      * that column's values. Called only when the column set actually changes — width doesn't
      * depend on the container, so a resize never needs to redo this.
      */
     private computeColumnWidths(): void {
         this.columnWidths = this.columns.map((column, i) => {
-            const manual = this.manualWidths.get(column.label);
+            const manual = this.manualWidths.get(column.key);
             return manual !== undefined ? manual : this.measureColumnWidth(i);
         });
     }
@@ -622,12 +663,18 @@ export class SearchTable {
         }
 
         const available = this.body.clientWidth || this.root.clientWidth;
+        this.laidOutWidth = this.body.clientWidth;
+        // The body's scrollbar takes room the header and totals row don't lose, so without this
+        // they stop scrolling short of the last column and the columns no longer line up.
+        const scrollbar = Math.max(0, this.body.offsetWidth - this.body.clientWidth);
+        this.head.style.borderRight = `${scrollbar}px solid transparent`;
+        this.foot.style.borderRight = `${scrollbar}px solid transparent`;
         const natural = this.columnWidths.reduce((sum, w) => sum + w, 0);
         const extra = available - natural;
 
         if (extra > 0) {
             const stretchable = this.columns
-                .map((column, i) => (this.manualWidths.has(column.label) ? -1 : i))
+                .map((column, i) => (this.manualWidths.has(column.key) ? -1 : i))
                 .filter((i) => i >= 0);
             const stretchableWidth = stretchable.reduce((sum, i) => sum + this.columnWidths[i], 0);
 
@@ -656,7 +703,7 @@ export class SearchTable {
         });
     }
 
-    /** Drags column `position`'s right edge to resize it, persisting the width by label. */
+    /** Drags column `position`'s right edge to resize it, persisting the width by field. */
     private startResize(evt: PointerEvent, position: number): void {
         evt.preventDefault();
         evt.stopPropagation();
@@ -671,7 +718,7 @@ export class SearchTable {
         const onMove = (moveEvt: PointerEvent) => {
             const width = Math.max(this.options.minColumnWidth, startWidth + (moveEvt.clientX - startX));
             this.columnWidths[position] = width;
-            this.manualWidths.set(this.columns[position].label, width);
+            this.manualWidths.set(this.columns[position].key, width);
             this.applyColumnWidths();
             this.renderBody();
             this.renderTotals();
@@ -715,6 +762,7 @@ export class SearchTable {
         }
         this.updateSortIndicators();
         this.refreshView();
+        this.callbacks.onSortChanged?.(this.sort);
     }
 
     private updateSortIndicators(): void {
@@ -731,6 +779,9 @@ export class SearchTable {
             return '';
         }
         if (column.type === 'number') {
+            if (column.isIdentifier && !column.format) {
+                return String(value);
+            }
             const n = Number(value);
             return isNaN(n) ? String(value) : this.formatterFor(column).format(n);
         }
@@ -755,9 +806,9 @@ export class SearchTable {
     private refreshView(): void {
         const columnsByIndex = this.columns;
         const active: { texts: string[]; needle: string }[] = [];
-        this.filters.forEach((needle, i) => {
-            if (columnsByIndex[i]) {
-                active.push({ texts: this.filterTextFor(i), needle });
+        this.filters.forEach((text, i) => {
+            if (this.showSearch && columnsByIndex[i]) {
+                active.push({ texts: this.filterTextFor(i), needle: text.toLowerCase() });
             }
         });
 
@@ -798,6 +849,10 @@ export class SearchTable {
         this.view = view;
         this.syncVirtualizer();
         this.renderBody();
+        if (this.body.clientWidth !== this.laidOutWidth) {
+            this.applyColumnWidths();
+            this.renderBody();
+        }
         this.renderTotals();
     }
 
@@ -829,7 +884,7 @@ export class SearchTable {
             cell.dataset.columnIndex = String(position);
             cell.style.width = `${this.renderWidths[position]}px`;
 
-            if (column.type === 'number') {
+            if (column.type === 'number' && !column.isIdentifier) {
                 let sum = 0;
                 let hasValue = false;
                 for (let v = 0; v < this.view.length; v++) {
@@ -913,6 +968,7 @@ export class SearchTable {
             }
             tr.dataset.row = String(rowIndex);
             tr.style.height = `${item.size}px`;
+            tr.style.lineHeight = `${item.size}px`;
             tr.style.transform = `translateY(${item.start}px)`;
             if (this.selected.has(rowIndex)) {
                 tr.classList.add('ts-selected');
