@@ -51,5 +51,5 @@ Any change to this policy will be published in this file, in the repository at
 Contact
 -------
 
-Francesco Mantovani — <https://www.jeeja.biz/>
+Francesco Mantovani — <https://bitlake.dev>
 Issues and questions: <https://github.com/francesco1119/TableSearch/issues>

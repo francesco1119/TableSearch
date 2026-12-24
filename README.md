@@ -49,6 +49,6 @@ See [PRIVACY.md](PRIVACY.md) and [TERMS.md](TERMS.md).
 Author
 ------
 
-Francesco Mantovani — <https://www.jeeja.biz/>
+Francesco Mantovani — <https://bitlake.dev>
 
 Bugs and feature requests: <https://github.com/francesco1119/TableSearch/issues>
