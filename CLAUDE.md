@@ -192,6 +192,12 @@ BI Desktop's own transition UI, not a TableSearch bug — don't chase it if seen
 
 # Next time — start here
 
+**1.3.12.0 is built locally only** (2026-12-26): not pushed, not sent to Partner Center. Tested in
+Power BI Desktop 2.161 the same day (update from 1.3.11, totals, filter, sort, tooltip, slicer). 1.3.11.0 is the version Microsoft is validating; keep its package in `dist/`. Change:
+numeric columns with no format string in the model get thousands separators and sensible decimals
+(`defaultDecimals` in `src/table.ts`); whole-number columns stay as they were, and the filter box matches
+with or without the separators.
+
 **Submitted to AppSource 20 Sep 2026**, went to manual validation, and came back **"Attention
 needed" on 24 Sep 2026** with three findings:
 

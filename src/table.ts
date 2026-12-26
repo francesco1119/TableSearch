@@ -186,6 +186,54 @@ function formatValue(value: unknown, type: ColumnType): string {
     }
 }
 
+/** Most decimals a column without a format string is given, however small its values are. */
+const MAX_DEFAULT_DECIMALS = 8;
+
+/**
+ * Decimals for a numeric column whose field has no format string in the model: 0 when every value
+ * is whole, otherwise as many as the values use, at least 2. The limit follows their size: 2 for
+ * thousands and up, 4 from 1 up (a coordinate, an exchange rate), more for a column of fractions so
+ * its smallest value stays visible. Values are read at 12 significant digits, so a sum stored as
+ * 34.999999999996 counts as 35.
+ */
+export function defaultDecimals(values: unknown[]): number {
+    let largest = 0;
+    const sizes: number[] = [];
+    values.forEach((value) => {
+        const n = value === null || value === undefined || value === '' ? NaN : Math.abs(Number(value));
+        if (isFinite(n) && n > 0) {
+            const size = Number(n.toPrecision(12));
+            sizes.push(size);
+            largest = Math.max(largest, size);
+        }
+    });
+
+    let smallest = largest;
+    let used = 0;
+    sizes.forEach((size) => {
+        // Next to the largest value this is a leftover of the arithmetic, not data.
+        if (size < largest * 1e-9) {
+            return;
+        }
+        smallest = Math.min(smallest, size);
+        while (used < MAX_DEFAULT_DECIMALS && Number(size.toFixed(used)) !== size) {
+            used++;
+        }
+    });
+    if (used === 0) {
+        return 0;
+    }
+
+    let limit = 2;
+    if (largest < 1) {
+        // Two significant digits of the smallest value.
+        limit = Math.min(MAX_DEFAULT_DECIMALS, Math.max(4, 1 - Math.floor(Math.log10(smallest))));
+    } else if (largest < 1000) {
+        limit = 4;
+    }
+    return Math.min(limit, Math.max(2, used));
+}
+
 /** Comparable form of a cell, so sorting a numeric column does not compare it as text. */
 function sortKey(value: unknown, type: ColumnType): number | string {
     if (value === null || value === undefined) {
@@ -285,6 +333,9 @@ export class SearchTable {
     /** One formatter per column, built lazily and keyed by column identity so it's invalidated
      *  automatically whenever `buildHeader` replaces `columns`. */
     private readonly formatters = new WeakMap<ITableColumn, valueFormatter.IValueFormatter>();
+    /** The same number without thousands separators, for columns using the default decimal format,
+     *  so typing 771587 still finds 771,587.30. */
+    private readonly plainFormatters = new WeakMap<ITableColumn, valueFormatter.IValueFormatter>();
 
     constructor(container: HTMLElement, callbacks: ITableCallbacks, options?: Partial<ITableOptions>) {
         this.options = { ...DEFAULT_TABLE_OPTIONS, ...options };
@@ -792,11 +843,30 @@ export class SearchTable {
         return formatValue(value, column.type);
     }
 
-    /** One formatter per column, built from its format string (or a sensible default). */
+    /**
+     * One formatter per column, built from its format string. Without one, a column holding decimals
+     * gets thousands separators and a fixed number of decimals; a column of whole numbers is left
+     * alone, because it may be a year or a code.
+     */
     private formatterFor(column: ITableColumn): valueFormatter.IValueFormatter {
         let formatter = this.formatters.get(column);
         if (!formatter) {
-            formatter = valueFormatter.create({ format: column.format, cultureSelector: this.locale });
+            let format = column.format;
+            if (!format && column.type === 'number') {
+                const decimals = defaultDecimals(this.rows.map((row) => row[column.index]));
+                if (decimals > 0) {
+                    const fraction = '0'.repeat(decimals);
+                    format = `#,0.${fraction}`;
+                    this.plainFormatters.set(
+                        column,
+                        valueFormatter.create({ format: `0.${fraction}`, cultureSelector: this.locale })
+                    );
+                } else {
+                    // Whole numbers, but a sum can still be stored as 34.999999999996.
+                    format = '0';
+                }
+            }
+            formatter = valueFormatter.create({ format, cultureSelector: this.locale });
             this.formatters.set(column, formatter);
         }
         return formatter;
@@ -861,7 +931,12 @@ export class SearchTable {
         let texts = this.filterText[position];
         if (!texts) {
             const column = this.columns[position];
-            texts = this.rows.map((row) => this.formatCell(row[column.index], column).toLowerCase());
+            texts = this.rows.map((row) => {
+                const text = this.formatCell(row[column.index], column).toLowerCase();
+                const plain = text ? this.plainFormatters.get(column) : undefined;
+                const n = plain ? Number(row[column.index]) : NaN;
+                return isNaN(n) ? text : `${text}\n${plain!.format(n)}`;
+            });
             this.filterText[position] = texts;
         }
         return texts;
